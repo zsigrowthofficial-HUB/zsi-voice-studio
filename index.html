@@ -29,6 +29,11 @@
          Google Fonts, so a slow connection can't blank the screen. Text
          renders in the system font, then swaps when Inter/Space Grotesk
          arrive. -->
+    <!-- Google sign-in script preloads in parallel with the app bundle
+         so the official Continue with Google button is ready for the
+         first tap (in-page account picker, never a redirect). -->
+    <link rel="preconnect" href="https://accounts.google.com" />
+    <script src="https://accounts.google.com/gsi/client" async defer onerror="this.dataset.failed='1'"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

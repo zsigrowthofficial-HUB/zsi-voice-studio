@@ -200,6 +200,71 @@ function detectEmotion(text: string): { emotion: Emotion; reason: string } {
   return { emotion: "calm", reason: "CALM" };
 }
 
+// Exact, clear English for voice-service failures — never a silent
+// no-audio, never a fake success. Missing configuration and exhausted
+// credits are named plainly so the customer (and owner) know the cause.
+function friendlyVoiceError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : "";
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("not configured") ||
+    lower.includes("did not accept the key") ||
+    lower.includes("key was not accepted") ||
+    lower.includes("(401)") ||
+    lower.includes("(403)")
+  ) {
+    return "Voice generation is not available right now — the voice service is not configured yet. Please try again later.";
+  }
+  if (
+    lower.includes("credit") ||
+    lower.includes("quota") ||
+    lower.includes("insufficient") ||
+    lower.includes("billing") ||
+    lower.includes("(402)")
+  ) {
+    return "Voice generation is paused — the voice service has run out of credits. Please try again later.";
+  }
+  if (lower.includes("(429)") || lower.includes("rate limit") || lower.includes("too many")) {
+    return "The voice service is busy right now (rate limit). Wait a moment and try again.";
+  }
+  if (
+    !raw ||
+    lower.includes("failed to fetch") ||
+    lower.includes("network") ||
+    lower.includes("load failed") ||
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("something went wrong")
+  ) {
+    return "Voice generation could not reach the voice service. Check your connection and try again.";
+  }
+  return raw;
+}
+
+// Voice-language matching by code AND name. Account voices carry codes
+// ("ur", "hi", "en", "en-US"); the filter offers names ("Urdu", "Hindi",
+// "English") — a plain substring check matched neither, so Urdu showed
+// only the preview-catalogue Anuj and English missed every en voice.
+// Urdu/Hindi/Hinglish/Roman Urdu are one spoken family in Sonic, so
+// they match each other (female Urdu/Hindi voices included).
+function voiceMatchesLanguage(voice: Voice, filter: string): boolean {
+  if (filter === "all") return true;
+  const codes = voice.language.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  const hay = `${voice.language} ${voice.name} ${voice.description} ${(voice.tags ?? []).join(" ")}`.toLowerCase();
+  if (filter === "english") {
+    return codes.some((c) => c === "en" || c.startsWith("en")) || hay.includes("english");
+  }
+  if (filter === "urdu" || filter === "hindi" || filter === "roman") {
+    return (
+      codes.some((c) => ["ur", "hi", "urdu", "hindi", "hinglish"].includes(c)) ||
+      hay.includes("urdu") ||
+      hay.includes("hindi") ||
+      hay.includes("hinglish")
+    );
+  }
+  return hay.includes(filter);
+}
+
 // ZSI Voice Studio logo — a soundwave mark in the ZSI brand colours
 // (Primary Blue tile, beige bars, white centre bar). Used on the login
 // screen, header, boot screen and error screen; the same mark ships as
@@ -614,9 +679,12 @@ function LoginGate({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [gisReady, setGisReady] = useState(false);
+  const [gisState, setGisState] = useState<"loading" | "ready" | "failed">("loading");
   const [gisAttempt, setGisAttempt] = useState(0);
   const googleButtonRef = useRef<HTMLDivElement>(null);
+  const initializedClientIdRef = useRef("");
+  const pendingGoogleClickRef = useRef(false);
+  const credentialHandlerRef = useRef<(credential: string) => void>(() => {});
   // After a successful sign-up that needs email confirmation, offer to
   // resend the confirmation email instead of leaving the customer stuck.
   const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
@@ -639,109 +707,146 @@ function LoginGate({
   // Services returns an ID token to the callback below, and the server
   // exchanges it with Supabase (grant_type=id_token) for a session.
 
-  // Load Google's script in the background only. The Continue with Google
-  // button below is our own and ALWAYS renders — Google's rendered button
-  // can come up blank inside this embedded frame, which left customers
-  // with no visible Google option at all.
+  // Google's script is preloaded from index.html so it is ready before
+  // the customer reaches for the button. The button they tap is Google's
+  // OWN official button (renderButton, ux_mode "popup"), shown visibly —
+  // a direct tap on it opens the account picker on the first click.
+  // The old design hid Google's button transparently over ours and fell
+  // back to One Tap prompt() on a miss; prompt() is suppressed/cooled
+  // down inside embedded frames, so first clicks failed with an error
+  // instead of opening the picker. prompt() is gone entirely.
+  // This effect also re-runs when the mode returns to signin/signup
+  // (e.g. Forgot password -> Back to login remounts the button
+  // container), so the official button is always re-rendered.
   useEffect(() => {
+    if (mode !== "signin" && mode !== "signup") return;
     if (!googleClientId) return;
     let cancelled = false;
-    function initGoogle() {
-      if (cancelled || !window.google) return;
-      // Google's script must never crash the login screen: any failure
-      // here just leaves the email/password form (and our own button,
-      // which retries) working.
+    let loadTimer = 0;
+    let readyTimer = 0;
+    let resizeTimer = 0;
+    let script: HTMLScriptElement | null = null;
+
+    function renderOfficialButton() {
+      if (cancelled || !window.google || !googleButtonRef.current) return;
       try {
-      window.google.accounts.id.initialize({
-        client_id: googleClientId,
-        callback: (resp) => void googleCredential(resp.credential),
-        ux_mode: "popup",
-        auto_select: false,
-        cancel_on_tap_outside: true,
-        error_callback: () => {
-          if (!cancelled) setGisReady(false);
-        },
-      });
-      // Google's own button, rendered over ours (see JSX): clicking it
-      // opens Google's account-picker popup (ux_mode: "popup") and the
-      // ID token comes back to the callback above — the page itself
-      // never navigates anywhere. One Tap prompt() alone is suppressed
-      // inside embedded frames, which is what used to push customers
-      // into the broken redirect fallback.
-      if (googleButtonRef.current) {
-        googleButtonRef.current.innerHTML = "";
-        const width = Math.min(
-          400,
-          Math.max(240, googleButtonRef.current.clientWidth || 320),
-        );
-        window.google.accounts.id.renderButton(googleButtonRef.current, {
+        if (initializedClientIdRef.current !== googleClientId) {
+          window.google.accounts.id.initialize({
+            client_id: googleClientId,
+            callback: (resp) => credentialHandlerRef.current(resp.credential),
+            ux_mode: "popup",
+            auto_select: false,
+            cancel_on_tap_outside: true,
+            error_callback: () => {
+              if (!cancelled) {
+                setError(
+                  "Google sign-in did not finish. Tap 'Continue with Google' to try again, or log in with your email and password.",
+                );
+              }
+            },
+          });
+          initializedClientIdRef.current = googleClientId;
+        }
+        const container = googleButtonRef.current;
+        setGisState("loading");
+        container.innerHTML = "";
+        const width = Math.min(400, Math.max(240, container.clientWidth || 320));
+        window.google.accounts.id.renderButton(container, {
           theme: "outline",
           size: "large",
           shape: "pill",
           text: "continue_with",
+          logo_alignment: "left",
           width: String(width),
         });
-      }
-      setGisReady(true);
+        // Google's iframe paints asynchronously; keep our own button
+        // visible underneath until it loads, then reveal the official
+        // button so the very first tap lands on Google's picker.
+        const reveal = () => {
+          if (cancelled) return;
+          setGisState("ready");
+          if (pendingGoogleClickRef.current) {
+            pendingGoogleClickRef.current = false;
+            setNotice("Google is ready — tap 'Continue with Google'.");
+          }
+        };
+        const iframe = container.querySelector("iframe");
+        if (iframe) {
+          iframe.addEventListener("load", reveal, { once: true });
+          readyTimer = window.setTimeout(reveal, 1200);
+        } else {
+          reveal();
+        }
       } catch {
-        if (!cancelled) setGisReady(false);
+        if (!cancelled) setGisState("failed");
       }
     }
+
+    function onScriptError() {
+      if (script) script.dataset.failed = "1";
+      if (!cancelled) setGisState("failed");
+    }
+
     if (window.google) {
-      initGoogle();
+      renderOfficialButton();
     } else {
-      const stale = document.querySelector<HTMLScriptElement>(
+      setGisState("loading");
+      script = document.querySelector<HTMLScriptElement>(
         'script[src="https://accounts.google.com/gsi/client"]',
       );
-      if (stale?.dataset.failed) stale.remove();
-      const existing = stale?.dataset.failed ? null : stale;
-      const script = existing ?? document.createElement("script");
-      script.addEventListener("load", initGoogle);
-      script.addEventListener("error", () => {
-        script.dataset.failed = "1";
-        if (!cancelled) setGisReady(false);
-      });
-      if (!existing) {
+      if (script?.dataset.failed) {
+        script.remove();
+        script = null;
+      }
+      if (!script) {
+        script = document.createElement("script");
         script.src = "https://accounts.google.com/gsi/client";
         script.async = true;
         document.head.appendChild(script);
       }
+      script.addEventListener("load", renderOfficialButton);
+      script.addEventListener("error", onScriptError);
+      loadTimer = window.setTimeout(() => {
+        if (!cancelled && !window.google) setGisState("failed");
+      }, 8000);
     }
+
+    function onResize() {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        if (window.google) renderOfficialButton();
+      }, 250);
+    }
+    window.addEventListener("resize", onResize);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(loadTimer);
+      window.clearTimeout(readyTimer);
+      window.clearTimeout(resizeTimer);
+      window.removeEventListener("resize", onResize);
+      script?.removeEventListener("load", renderOfficialButton);
+      script?.removeEventListener("error", onScriptError);
     };
-    // googleCredential is stable enough for the login screen
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [googleClientId, gisAttempt]);
+  }, [googleClientId, mode, gisAttempt]);
 
-  // Clicking Continue with Google always opens Google account selection:
-  // the in-page picker when Google's script is ready, otherwise the
-  // top-level Google login window. Never a blank or error page.
+  // Our own button shows only while Google's official button is still
+  // loading (or failed). Tapping it never redirects and never calls
+  // One Tap: it waits for / retries the official button, then asks for
+  // one tap on it — the tap that opens the picker reliably.
   function continueWithGoogle() {
     setError("");
-    setNotice("");
-    if (gisReady && window.google) {
-      try {
-        window.google.accounts.id.prompt((notification) => {
-          if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
-            // Picker did not show (embedded frame / cooldown). Stay on
-            // this page and say so — never redirect anywhere.
-            setError(
-              "The Google account picker did not open. Tap 'Continue with Google' once more, or log in with your email and password below.",
-            );
-          }
-        });
-        return;
-      } catch {
-        /* fall through to the retry message */
-      }
+    if (!googleClientId) {
+      setNotice("");
+      setError("Google login is not available right now. Log in with your email and password below.");
+      return;
     }
-    // Google's script has not loaded (or failed): retry loading it
-    // in-page instead of sending the customer to another site.
-    setGisAttempt((attempt) => attempt + 1);
-    setError(
-      "Google login is still loading. Wait a moment, then tap 'Continue with Google' again, or log in with your email and password.",
-    );
+    pendingGoogleClickRef.current = true;
+    setNotice("Loading Google sign-in…");
+    if (gisState === "failed") {
+      setGisState("loading");
+      setGisAttempt((attempt) => attempt + 1);
+    }
   }
 
   async function submit() {
@@ -848,6 +953,10 @@ function LoginGate({
     }
   }
 
+  useEffect(() => {
+    credentialHandlerRef.current = (credential) => void googleCredential(credential);
+  });
+
   async function googleCredential(credential: string) {
     setError("");
     setNotice("");
@@ -931,27 +1040,33 @@ function LoginGate({
 
         {(mode === "signin" || mode === "signup") && (
         <>
-        <div className="relative mt-4">
-          {/* Our own button, always visible on Login and Sign up — never
-              hidden behind Google's script or config loading. Google's
-              official button renders transparently over it once loaded,
-              so the click opens Google's in-page account picker and the
-              ID token returns here; there is no redirect at all. */}
-          <button
-            type="button"
-            disabled={busy}
-            onClick={continueWithGoogle}
-            className="flex min-h-[52px] w-full items-center justify-center gap-3 rounded-full border border-[var(--border)] bg-[var(--surface)] px-6 py-3 font-display text-[15px] font-bold shadow-[var(--shadow-card)] disabled:opacity-60"
-          >
-            <GoogleIcon />
-            Continue with Google
-          </button>
+        <div className="relative mt-4 min-h-[52px]">
+          {/* Google's official button, visible: a direct tap opens the
+              account picker in-page (no redirect, no One Tap). Our own
+              button sits underneath only until Google's button paints,
+              so "Continue with Google" is never missing or blank. */}
+          {gisState !== "ready" && (
+            <button
+              type="button"
+              // While Google's button loads this stays visibly pending
+              // and disabled, so the first real tap always lands on
+              // Google's official button and opens the picker. It only
+              // becomes tappable if loading failed (tap = retry).
+              disabled={busy || gisState === "loading"}
+              aria-busy={gisState === "loading"}
+              onClick={continueWithGoogle}
+              className="absolute inset-0 flex min-h-[52px] w-full items-center justify-center gap-3 rounded-full border border-[var(--border)] bg-[var(--surface)] px-6 py-3 font-display text-[15px] font-bold shadow-[var(--shadow-card)] disabled:opacity-70"
+            >
+              <GoogleIcon />
+              {gisState === "loading" ? "Loading Google sign-in…" : "Continue with Google"}
+            </button>
+          )}
           <div
             ref={googleButtonRef}
-            aria-hidden="true"
-            className={`absolute inset-0 flex items-center justify-center overflow-hidden opacity-[0.01] [&_iframe]:max-w-full ${
-              busy ? "pointer-events-none" : "[&_iframe]:pointer-events-auto"
-            } pointer-events-none`}
+            aria-label="Continue with Google"
+            className={`flex min-h-[52px] items-center justify-center transition-opacity [&_iframe]:max-w-full ${
+              gisState === "ready" && !busy ? "opacity-100" : "pointer-events-none opacity-0"
+            }`}
           />
         </div>
 
@@ -976,7 +1091,10 @@ function LoginGate({
                 type="text"
                 autoComplete="name"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setError("");
+                }}
                 placeholder="Your name"
                 className={inputClass}
               />
@@ -994,12 +1112,20 @@ function LoginGate({
                 autoCorrect="off"
                 spellCheck={false}
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  // Clear stale validation the moment the email changes —
+                  // an old temporary-email error/hint must never linger
+                  // over a different (e.g. owner Gmail) address.
+                  setError("");
+                  setNotice("");
+                  setAwaitingConfirmation(false);
+                }}
                 placeholder="you@example.com"
                 className={inputClass}
               />
-              {mode === "signup" && (
-                <p className="mt-1.5 text-[13px] text-[var(--dim)]">
+              {mode === "signup" && isTempMail(email) && (
+                <p className="mt-1.5 text-[13px] font-medium text-red-700 dark:text-red-300" role="alert">
                   Temporary email is not allowed — use a real email.
                 </p>
               )}
@@ -1029,7 +1155,10 @@ function LoginGate({
                     type={showPassword ? "text" : "password"}
                     autoComplete="current-password"
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setError("");
+                    }}
                     placeholder="••••••••"
                     className={`${inputClass} pr-14`}
                   />
@@ -1040,7 +1169,10 @@ function LoginGate({
                     type={showPassword ? "text" : "password"}
                     autoComplete="new-password"
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setError("");
+                    }}
                     placeholder="At least 6 characters"
                     className={`${inputClass} pr-14`}
                   />
@@ -1221,7 +1353,13 @@ function StudioApp() {
   // (server sets user.owner) — never for an email/password signup.
   const [sessionVerified, setSessionVerified] = useState(false);
   const [sessionChecked, setSessionChecked] = useState(false);
-  const isOwner = sessionVerified && googleUser?.owner === true;
+  // Strictly the owner's Google-verified session: server-set owner flag
+  // AND the owner email AND a session the server has verified. A cached
+  // or tampered local user record alone never unlocks owner controls.
+  const isOwner =
+    sessionVerified &&
+    googleUser?.owner === true &&
+    googleUser.email.trim().toLowerCase() === "zsigrowthofficial@gmail.com";
 
   // Public Google config from the server: once the owner has saved it,
   // Continue with Google works on every customer's device.
@@ -1230,7 +1368,17 @@ function StudioApp() {
     queryFn: () => api.getAuthConfig({}),
   });
   const serverGoogleClientId = authConfig.data?.googleClientId ?? "";
-  const effectiveGoogleClientId = serverGoogleClientId || googleClientId;
+  // Cache the public Client ID on-device so Google's button can render
+  // immediately on the next visit, without waiting for the config fetch.
+  const [cachedGoogleClientId, setCachedGoogleClientId] = useState(() =>
+    loadLocal("zsi_google_client_id_public"),
+  );
+  useEffect(() => {
+    if (!serverGoogleClientId) return;
+    saveLocal("zsi_google_client_id_public", serverGoogleClientId);
+    setCachedGoogleClientId(serverGoogleClientId);
+  }, [serverGoogleClientId]);
+  const effectiveGoogleClientId = serverGoogleClientId || googleClientId || cachedGoogleClientId;
   // Shipped public config: history syncs to Supabase for every customer
   // (own-row RLS via their session token) with nothing to paste or see.
   const effectiveSupabaseUrl = supabaseUrl || authConfig.data?.supabaseUrl || "";
@@ -1280,6 +1428,7 @@ function StudioApp() {
           setGoogleUser(result.user);
           saveLocal("zsi_google_user", JSON.stringify(result.user));
         } else {
+          setSessionVerified(false);
           setSessionToken("");
           setGoogleUser(null);
           saveLocal("zsi_session_token", "");
@@ -1306,6 +1455,7 @@ function StudioApp() {
       } catch {
         /* validation below fills the user in */
       }
+      setSessionVerified(false);
       setSessionChecked(false);
       setSessionToken(stored);
     }
@@ -1346,6 +1496,7 @@ function StudioApp() {
   const [ttsNotice, setTtsNotice] = useState("");
   const [ttsError, setTtsError] = useState("");
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const history = useQuery({ queryKey: ["history"], queryFn: () => api.listHistory({}) });
   const invalidateHistory = () => queryClient.invalidateQueries({ queryKey: ["history"] });
@@ -1444,8 +1595,9 @@ function StudioApp() {
   useEffect(() => {
     if (effectiveApiKey && autoLoadedKeyRef.current !== effectiveApiKey) {
       autoLoadedKeyRef.current = effectiveApiKey;
-      fetchAccountVoices(effectiveApiKey).catch(() => {
+      fetchAccountVoices(effectiveApiKey).catch((err) => {
         autoLoadedKeyRef.current = "";
+        setTtsError(friendlyVoiceError(err));
       });
     }
     // fetchAccountVoices is stable enough for this auto-load
@@ -1471,12 +1623,29 @@ function StudioApp() {
     return all;
   }
 
-  function speakBrowserFallback(text: string, emo: Emotion, langCode: string) {
+  // Browser-voice preview. Resolves true ONLY when speech actually
+  // starts (onstart); if the browser produces no audio, it resolves
+  // false and shows a clear error — never a silent no-audio.
+  async function speakBrowserFallback(text: string, emo: Emotion, langCode: string): Promise<boolean> {
     if (!("speechSynthesis" in window)) {
-      setTtsError("Voice is not available in this browser.");
+      setTtsError("Voice preview is not available in this browser. Try Chrome, or generate the voice on the Speak page.");
       return false;
     }
     window.speechSynthesis.cancel();
+    // Voices load asynchronously in some browsers; wait briefly for them.
+    if (window.speechSynthesis.getVoices().length === 0) {
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, 800);
+        window.speechSynthesis.addEventListener(
+          "voiceschanged",
+          () => {
+            window.clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+    }
     const utter = new SpeechSynthesisUtterance(text);
     const preset = EMOTIONS.find((e) => e.value === emo) ?? EMOTIONS[0];
     utter.lang = langCode === "en" ? "en-US" : "ur-PK";
@@ -1486,13 +1655,65 @@ function StudioApp() {
     const voices = window.speechSynthesis.getVoices();
     const match =
       voices.find((v) => v.lang.toLowerCase().startsWith(utter.lang.slice(0, 2))) ??
-      voices.find((v) => v.lang.toLowerCase().startsWith("en"));
+      voices.find((v) => v.lang.toLowerCase().startsWith("en")) ??
+      voices[0];
     if (match) utter.voice = match;
-    utter.onend = () => setSpeaking(false);
-    utter.onerror = () => setSpeaking(false);
-    setSpeaking(true);
-    window.speechSynthesis.speak(utter);
-    return true;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      utter.onstart = () => {
+        setSpeaking(true);
+        finish(true);
+      };
+      utter.onend = () => setSpeaking(false);
+      utter.onerror = (event) => {
+        setSpeaking(false);
+        if (event.error !== "interrupted" && event.error !== "canceled") {
+          setTtsError("Voice preview could not play in this browser. Try Chrome, or generate the voice on the Speak page.");
+          finish(false);
+        }
+      };
+      window.speechSynthesis.speak(utter);
+      // Some browsers accept speak() and then produce nothing at all.
+      window.setTimeout(() => {
+        if (!settled && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+          setSpeaking(false);
+          setTtsError("Voice preview could not play in this browser. Try Chrome, or generate the voice on the Speak page.");
+          finish(false);
+        }
+      }, 1800);
+    });
+  }
+
+  // Voice Library preview: real preview audio when the account provides
+  // it, browser voice otherwise — with visible feedback either way.
+  async function previewVoice(voice: Voice) {
+    setTtsError("");
+    setTtsNotice("");
+    previewAudioRef.current?.pause();
+    if (voice.previewUrl) {
+      const audio = new Audio(voice.previewUrl);
+      previewAudioRef.current = audio;
+      try {
+        await audio.play();
+        setSpeaking(true);
+        audio.onended = () => setSpeaking(false);
+        setTtsNotice(`Playing preview · ${voice.name}`);
+        return;
+      } catch {
+        /* fall through to browser voice */
+      }
+    }
+    const ok = await speakBrowserFallback(
+      `Hello, I am ${voice.name.split("–")[0]?.trim() ?? voice.name}. Welcome to ZSI Voice Studio!`,
+      voice.emotion,
+      voiceMatchesLanguage(voice, "english") && !voiceMatchesLanguage(voice, "urdu") ? "en" : "ur",
+    );
+    if (ok) setTtsNotice(`Playing preview · ${voice.name}`);
   }
 
   async function generateSpeech(textOverride?: string) {
@@ -1506,59 +1727,75 @@ function StudioApp() {
     const emo = autoEmotion ? detectEmotion(text).emotion : emotion;
     if (autoEmotion) setEmotion(emo);
 
-    if (effectiveApiKey && selectedVoice.id) {
-      setGenerating(true);
-      try {
-        const { audioBase64, contentType } = await api.cartesiaTts({
-          apiKey: effectiveApiKey,
-          transcript: text,
-          voiceId: selectedVoice.id,
-          language: ttsLanguage,
-          emotion: emo,
-          speed,
-          volume,
-          sampleRate,
-          pronunciationDictId: pronunciationDictId.trim() || undefined,
-          normalization,
-        });
-        const blob = base64ToBlob(audioBase64, contentType);
-        if (audioUrl) URL.revokeObjectURL(audioUrl);
-        const url = URL.createObjectURL(blob);
-        setAudioUrl(url);
-        playUiSound("success");
-        setTtsNotice(`Ready · ${selectedVoice.name} · ${emo.toUpperCase()}`);
-        persistGeneration({
-          text,
-          emotion: emo,
-          voiceName: selectedVoice.name,
-          language: ttsLanguage,
-          engine: "Sonic 3.6 (Cartesia)",
-        });
-        requestAnimationFrame(() => audioRef.current?.play().catch(() => {}));
-      } catch (err) {
-        playUiSound("error");
-        setTtsError(err instanceof Error ? err.message : "Generation failed. Please try again.");
-      } finally {
-        setGenerating(false);
-      }
+    // No studio voice configured: say so exactly. No browser-voice
+    // stand-in, no fake success, no history row, no download.
+    if (!effectiveApiKey) {
+      playUiSound("error");
+      setTtsError(
+        "Voice generation is not available right now — the voice service is not configured yet. Please try again later.",
+      );
       return;
     }
 
-    const ok = speakBrowserFallback(text, emo, ttsLanguage);
-    if (ok) {
-      setTtsNotice(`Browser voice · ${emo.toUpperCase()}`);
+    setGenerating(true);
+    try {
+      // Preview-catalogue voices (e.g. Anuj) have no account ID until
+      // the library loads; resolve the real voice first.
+      let voice = selectedVoice;
+      if (!voice.id) {
+        const all = await fetchAccountVoices(effectiveApiKey);
+        const found =
+          all.find((v) => v.name.toLowerCase().startsWith(voice.name.split("–")[0]?.trim().toLowerCase() ?? "")) ??
+          all.find((v) => /anuj/i.test(v.name));
+        if (found) voice = found;
+      }
+      if (!voice.id) {
+        throw new Error("The selected voice is not available right now. Open the Voice Library, refresh voices, and try again.");
+      }
+      const { audioBase64, contentType } = await api.cartesiaTts({
+        apiKey: effectiveApiKey,
+        transcript: text,
+        voiceId: voice.id,
+        language: ttsLanguage,
+        emotion: emo,
+        speed,
+        volume,
+        sampleRate,
+        pronunciationDictId: pronunciationDictId.trim() || undefined,
+        normalization,
+      });
+      if (!audioBase64) {
+        throw new Error("Voice generation returned no audio. Please try again.");
+      }
+      const blob = base64ToBlob(audioBase64, contentType);
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      const url = URL.createObjectURL(blob);
+      setAudioUrl(url);
+      playUiSound("success");
+      setTtsNotice(`Ready · ${voice.name} · ${emo.toUpperCase()}`);
       persistGeneration({
         text,
         emotion: emo,
-        voiceName: selectedVoice.name,
+        voiceName: voice.name,
         language: ttsLanguage,
-        engine: "Browser voice",
+        engine: "Sonic 3.6 (Cartesia)",
       });
+      window.setTimeout(() => {
+        audioRef.current?.play().catch(() => {
+          setTtsNotice(`Ready · ${voice.name} · ${emo.toUpperCase()} — tap play on the player to listen.`);
+        });
+      }, 60);
+    } catch (err) {
+      playUiSound("error");
+      setTtsError(friendlyVoiceError(err));
+    } finally {
+      setGenerating(false);
     }
   }
 
   function stopSpeaking() {
     if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    previewAudioRef.current?.pause();
     audioRef.current?.pause();
     setSpeaking(false);
   }
@@ -1573,7 +1810,7 @@ function StudioApp() {
     { page: "settings", label: "Settings", icon: Settings },
   ];
 
-  const mobileNavItems = navItems.filter((item) => item.page !== "developers");
+  const mobileNavItems = navItems; // every page on mobile too, Developers included
 
   // Cached session: confirm with the server before rendering the studio
   // (visible branded loader, 5s cap above — never a black screen).
@@ -1674,7 +1911,44 @@ function StudioApp() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-4 pb-36 sm:px-8 md:pb-20">
+      <main className="mx-auto max-w-7xl px-4 pb-48 sm:px-8 md:pb-20">
+        {(ttsError || ttsNotice) && (
+          <div
+            className={`sticky top-[76px] z-20 mt-4 rounded-2xl border px-4 py-3 shadow-[var(--shadow-lift)] ${
+              ttsError
+                ? "border-red-600/40 bg-red-500/10 text-red-700 dark:text-red-300"
+                : "border-[var(--border)] bg-[var(--surface)]"
+            }`}
+            role={ttsError ? "alert" : "status"}
+          >
+            <div className="flex items-start gap-3">
+              <p className="flex-1 text-sm font-semibold">{ttsError || ttsNotice}</p>
+              <button
+                type="button"
+                aria-label="Dismiss message"
+                onClick={() => {
+                  setTtsError("");
+                  setTtsNotice("");
+                }}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-lg leading-none"
+              >
+                ×
+              </button>
+            </div>
+            {audioUrl && page !== "tts" && (
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <audio ref={audioRef} src={audioUrl} controls className="min-w-56 flex-1" aria-label="Generated audio player" />
+                <a
+                  href={audioUrl}
+                  download="zsi-voice-studio.wav"
+                  className="flex items-center gap-2 rounded-full bg-[var(--beige)] px-4 py-2.5 text-sm font-semibold text-[#050b1f]"
+                >
+                  <Download className="h-4 w-4" /> Download WAV
+                </a>
+              </div>
+            )}
+          </div>
+        )}
         {page === "home" && (
           <HomePage
             speaking={speaking}
@@ -1767,17 +2041,6 @@ function StudioApp() {
                     {detected.reason}
                   </p>
                 )}
-                {ttsNotice && (
-                  <p className="mt-3 rounded-xl border border-[var(--border)] px-3.5 py-2.5 text-sm" role="status">
-                    {ttsNotice}
-                  </p>
-                )}
-                {ttsError && (
-                  <p className="mt-3 rounded-xl bg-red-500/15 px-3.5 py-2.5 text-sm text-red-300" role="alert">
-                    {ttsError}
-                  </p>
-                )}
-
                 <div className="mt-4 flex flex-wrap items-center gap-3">
                   <button
                     type="button"
@@ -2004,18 +2267,7 @@ function StudioApp() {
               setEmotion(voice.emotion);
               setPage("tts");
             }}
-            onPreview={(voice) => {
-              if (voice.previewUrl) {
-                const audio = new Audio(voice.previewUrl);
-                void audio.play().catch(() => {});
-                return;
-              }
-              speakBrowserFallback(
-                `Hello, I am ${voice.name.split("–")[0]?.trim() ?? voice.name}. Welcome to ZSI Voice Studio!`,
-                voice.emotion,
-                "ur",
-              );
-            }}
+            onPreview={(voice) => void previewVoice(voice)}
           />
         )}
 
@@ -2062,7 +2314,9 @@ function StudioApp() {
               const b = saveLocal("zsi_supabase_anon_key", key);
               return a && b;
             }}
-            onTestSupabase={(url, key) => api.supabaseTest({ projectUrl: url, anonKey: key })}
+            onTestSupabase={(url, key) =>
+              api.supabaseTest({ projectUrl: url, anonKey: key, token: sessionToken || undefined })
+            }
             googleUser={googleUser}
             onGoogleUser={(user) => {
               if (!user) setSessionVerified(false);
@@ -2082,7 +2336,7 @@ function StudioApp() {
         className="fixed inset-x-3 bottom-safe-offset-3 z-30 rounded-[24px] border border-[var(--border)] bg-[var(--surface)]/95 shadow-[var(--shadow-lift)] backdrop-blur-xl md:hidden"
         aria-label="Main"
       >
-        <div className="grid grid-cols-6 p-1.5">
+        <div className="grid grid-cols-7 p-1.5">
           {mobileNavItems.map((item) => {
             const Icon = item.icon;
             return (
@@ -2091,12 +2345,13 @@ function StudioApp() {
                 type="button"
                 onClick={() => setPage(item.page)}
                 aria-current={page === item.page ? "page" : undefined}
-                className={`flex min-h-[52px] flex-col items-center justify-center gap-1 rounded-[18px] px-0.5 py-2 text-[11px] font-bold leading-none ${
+                aria-label={item.label}
+                className={`flex min-h-[52px] flex-col items-center justify-center gap-1 rounded-[18px] px-0.5 py-2 text-[10px] font-bold leading-none ${
                   page === item.page ? "bg-[var(--accent)] text-white shadow-[var(--shadow-btn)]" : "text-[var(--dim)]"
                 }`}
               >
                 <Icon className="h-5 w-5" aria-hidden="true" />
-                {item.label}
+                {item.page === "developers" ? "Dev" : item.label}
               </button>
             );
           })}
@@ -2558,7 +2813,7 @@ function SttPage({
       setNotice("Transcript ready.");
       onSaveTranscript(text, language, "Ink (Cartesia)");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Transcription failed.");
+      setError(friendlyVoiceError(err));
     } finally {
       setTranscribing(false);
     }
@@ -2782,8 +3037,7 @@ function VoicesPage({
     const matchesQuery =
       !query ||
       `${voice.name} ${voice.language} ${voice.description}`.toLowerCase().includes(query.toLowerCase());
-    const matchesLanguage =
-      languageFilter === "all" || voice.language.toLowerCase().includes(languageFilter);
+    const matchesLanguage = voiceMatchesLanguage(voice, languageFilter);
     const matchesGender = genderFilter === "all" || voice.gender.toLowerCase() === genderFilter;
     const matchesEmotion = emotionFilter === "all" || voice.emotion === emotionFilter;
     const matchesStyle =
@@ -2829,7 +3083,7 @@ function VoicesPage({
                   const count = await onLoadAccountVoices();
                   setNotice(`${count} voices loaded.`);
                 } catch (err) {
-                  setError(err instanceof Error ? err.message : "Could not load voices.");
+                  setError(friendlyVoiceError(err));
                 } finally {
                   setLoading(false);
                 }
@@ -2891,13 +3145,16 @@ function VoicesPage({
             />
           </div>
         </div>
+        <p className="text-xs font-semibold text-[var(--dim)]" role="status">
+          {filtered.length} {filtered.length === 1 ? "voice" : "voices"}
+        </p>
         {notice && (
           <p className="rounded-xl border border-[var(--border)] px-3.5 py-2.5 text-sm" role="status">
             {notice}
           </p>
         )}
         {error && (
-          <p className="rounded-xl bg-red-500/15 px-3.5 py-2.5 text-sm text-red-300" role="alert">
+          <p className="rounded-xl bg-red-500/15 px-3.5 py-2.5 text-sm font-semibold text-red-700 dark:text-red-300" role="alert">
             {error}
           </p>
         )}
@@ -2905,7 +3162,7 @@ function VoicesPage({
 
       {filtered.length === 0 ? (
         <p className="mt-6 rounded-2xl border border-dashed border-[var(--border)] px-4 py-8 text-center text-[var(--dim)]">
-          No voices found.
+          No voices found for these filters. Try All languages.
         </p>
       ) : (
         <ul className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -3193,75 +3450,27 @@ function SettingsPage({
   onGoogleUser: (user: GoogleUser | null) => void;
 }) {
   const [keyDraft, setKeyDraft] = useState("");
-  const [clientIdDraft, setClientIdDraft] = useState(googleClientId);
+  const [clientIdDraft, setClientIdDraft] = useState(""); // filled only for the owner session (effect below)
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [testing, setTesting] = useState(false);
-  const [supaUrlDraft, setSupaUrlDraft] = useState(supabaseUrl);
+  const [supaUrlDraft, setSupaUrlDraft] = useState(""); // filled only for the owner session (effect below)
   const [supaKeyDraft, setSupaKeyDraft] = useState("");
   const [supaTesting, setSupaTesting] = useState(false);
   const [sqlCopied, setSqlCopied] = useState(false);
-  const googleButtonRef = useRef<HTMLDivElement | null>(null);
-
-  // Google sign-in works from the Client ID saved on this device. Signing in
-  // with the owner's Google account is what unlocks the manage options below;
-  // every other account (and signed-out visitors) sees status only.
+  // Owner controls render ONLY for the owner's verified session
+  // (isOwner). Config values are blanked for everyone else, so a
+  // customer/non-owner never sees the Google Client ID, Supabase
+  // URL/key, Cartesia key field, or any API-connected status text.
+  const ownerApiKey = isOwner ? apiKey : "";
+  const ownerGoogleClientId = isOwner ? googleClientId : "";
+  const ownerSupabaseUrl = isOwner ? supabaseUrl : "";
+  const ownerSupabaseKey = isOwner ? supabaseKey : "";
   useEffect(() => {
-    if (!googleClientId || googleUser) return;
-    let cancelled = false;
-    function initGoogle() {
-      if (cancelled || !window.google || !googleButtonRef.current) return;
-      try {
-      window.google.accounts.id.initialize({
-        client_id: googleClientId,
-        callback: (resp) => {
-          try {
-            const payload = resp.credential.split(".")[1] ?? "";
-            const decoded = JSON.parse(
-              atob(payload.replace(/-/g, "+").replace(/_/g, "/")),
-            ) as { name?: string; email?: string; picture?: string };
-            onGoogleUser({
-              name: decoded.name ?? "Google user",
-              email: decoded.email ?? "",
-              picture: decoded.picture ?? "",
-            });
-            setNotice("Signed in with Google. Welcome!");
-          } catch {
-            setError("Could not read the Google sign-in response. Please try again.");
-          }
-        },
-        ux_mode: "popup",
-        auto_select: false,
-        cancel_on_tap_outside: true,
-      });
-      googleButtonRef.current.innerHTML = "";
-      window.google.accounts.id.renderButton(googleButtonRef.current, {
-        theme: "filled_blue",
-        size: "large",
-        shape: "pill",
-        text: "continue_with",
-        width: "300",
-      });
-      } catch {
-        /* Google button unavailable — Settings stays fully usable */
-      }
-    }
-    if (window.google) {
-      initGoogle();
-    } else {
-      const script = document.createElement("script");
-      script.src = "https://accounts.google.com/gsi/client";
-      script.async = true;
-      script.onload = initGoogle;
-      script.onerror = () => setError("The Google sign-in script did not load. Check your connection and try again.");
-      document.head.appendChild(script);
-    }
-    return () => {
-      cancelled = true;
-    };
-    // onGoogleUser is stable enough for this settings screen
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [googleClientId, googleUser]);
+    if (!isOwner) return;
+    setClientIdDraft(googleClientId);
+    setSupaUrlDraft(supabaseUrl);
+  }, [isOwner, googleClientId, supabaseUrl]);
 
   return (
     <section aria-label="Settings" className="pt-10 sm:pt-14">
@@ -3288,11 +3497,6 @@ function SettingsPage({
           <h2 className="font-display flex items-center gap-2 text-xl font-bold">
             <KeyRound className="h-5 w-5 text-[var(--accent-bright)]" aria-hidden="true" /> Cartesia API
           </h2>
-          <p className="mt-4 flex items-center gap-2.5 rounded-xl bg-[var(--surface2)] px-3.5 py-3 text-sm font-semibold" role="status">
-            <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${apiKey ? "bg-emerald-500" : "bg-amber-500"}`} aria-hidden="true" />
-            {apiKey && isOwner ? `Key saved: ••••••••${apiKey.slice(-4)}` : "Sonic 3.6"}
-          </p>
-
           {isOwner && (
             <>
               <label htmlFor="api-key" className="mt-4 block text-sm font-semibold">
@@ -3352,7 +3556,7 @@ function SettingsPage({
                 >
                   {testing ? "Saving + testing…" : "Save & test key"}
                 </button>
-                {apiKey && (
+                {ownerApiKey && (
                   <button
                     type="button"
                     onClick={() => {
@@ -3397,19 +3601,8 @@ function SettingsPage({
                 Sign out
               </button>
             </div>
-          ) : googleClientId ? (
-            <div className="mt-4">
-              <p className="flex items-center gap-2.5 rounded-xl bg-[var(--surface2)] px-3.5 py-3 text-sm font-semibold" role="status">
-                <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
-                Google
-              </p>
-              <div ref={googleButtonRef} className="mt-4" aria-label="Continue with Google" />
-            </div>
           ) : (
-            <p className="mt-4 flex items-center gap-2.5 rounded-xl bg-[var(--surface2)] px-3.5 py-3 text-sm font-semibold" role="status">
-              <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
-              Google sign-in
-            </p>
+            <p className="mt-4 text-sm text-[var(--dim)]">Sign in to see your account.</p>
           )}
 
           {isOwner && (
@@ -3438,7 +3631,7 @@ function SettingsPage({
                 >
                   Save Client ID
                 </button>
-                {googleClientId && (
+                {ownerGoogleClientId && (
                   <button
                     type="button"
                     onClick={() => {
@@ -3461,13 +3654,6 @@ function SettingsPage({
           <h2 className="font-display flex items-center gap-2 text-xl font-bold">
             <Database className="h-5 w-5 text-[var(--accent-bright)]" aria-hidden="true" /> Supabase
           </h2>
-          <p className="mt-4 flex items-center gap-2.5 rounded-xl bg-[var(--surface2)] px-3.5 py-3 text-sm font-semibold" role="status">
-            <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${supabaseUrl && supabaseKey ? "bg-emerald-500" : "bg-amber-500"}`} aria-hidden="true" />
-            {supabaseUrl && supabaseKey
-              ? "History is saved in Supabase."
-              : "History is saved in the studio."}
-          </p>
-
           {isOwner && (
             <>
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
@@ -3501,7 +3687,7 @@ function SettingsPage({
                     spellCheck={false}
                     value={supaKeyDraft}
                     onChange={(e) => setSupaKeyDraft(e.target.value)}
-                    placeholder={supabaseKey ? "Saved — paste a new one to change it" : "eyJhbGciOi…"}
+                    placeholder={ownerSupabaseKey ? "Saved — paste a new one to change it" : "eyJhbGciOi…"}
                     className="mt-1.5 w-full rounded-[14px] border border-[var(--border)] bg-[var(--bg)] px-4 py-3.5 outline-none focus:border-[var(--accent-bright)]"
                   />
                 </div>
@@ -3513,10 +3699,10 @@ function SettingsPage({
               <div className="mt-3 flex flex-wrap gap-2.5">
                 <button
                   type="button"
-                  disabled={supaTesting || !supaUrlDraft.trim() || (!supaKeyDraft.trim() && !supabaseKey)}
+                  disabled={supaTesting || !supaUrlDraft.trim() || (!supaKeyDraft.trim() && !ownerSupabaseKey)}
                   onClick={async () => {
                     const url = supaUrlDraft.trim().replace(/\/$/, "");
-                    const key = sanitizeApiKey(supaKeyDraft) || supabaseKey;
+                    const key = sanitizeApiKey(supaKeyDraft) || ownerSupabaseKey;
                     setSupaTesting(true);
                     setError("");
                     setNotice("");
@@ -3546,7 +3732,7 @@ function SettingsPage({
                 >
                   {supaTesting ? "Saving + testing…" : "Save & test Supabase"}
                 </button>
-                {(supabaseUrl || supabaseKey) && (
+                {(ownerSupabaseUrl || ownerSupabaseKey) && (
                   <button
                     type="button"
                     onClick={() => {

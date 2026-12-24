@@ -105,7 +105,7 @@ export const api = {
   }) => call<{ audioBase64: string; contentType: string }>("cartesiaTts", args),
   cartesiaStt: (args: { apiKey: string; fileBase64: string; mimeType: string; fileName: string; language: string }) =>
     call<{ text: string; words: { word: string; start: number; end: number }[] }>("cartesiaStt", args),
-  supabaseTest: (args: { projectUrl: string; anonKey: string }) =>
+  supabaseTest: (args: { projectUrl: string; anonKey: string; token?: string }) =>
     call<{ generationsTable: boolean; transcriptsTable: boolean }>("supabaseTest", args),
   supabaseInsert: (args: Args) => call<{ ok: boolean }>("supabaseInsert", args),
   supabaseHistory: (args: { projectUrl: string; anonKey: string; accessToken?: string }) =>

@@ -1806,11 +1806,12 @@ function StudioApp() {
     { page: "tts", label: "Speak", icon: AudioLines },
     { page: "stt", label: "Listen", icon: Mic },
     { page: "voices", label: "Voices", icon: Library },
-    { page: "developers", label: "Developers", icon: Code2 },
+    // Developers/API/SQL/config are owner-only (ZSI Growth) — never in customer navigation.
+    ...(isOwner ? [{ page: "developers" as Page, label: "Developers", icon: Code2 }] : []),
     { page: "settings", label: "Settings", icon: Settings },
   ];
 
-  const mobileNavItems = navItems; // every page on mobile too, Developers included
+  const mobileNavItems = navItems; // Developers/Dev appears only for the owner
 
   // Cached session: confirm with the server before rendering the studio
   // (visible branded loader, 5s cap above — never a black screen).
@@ -1949,8 +1950,9 @@ function StudioApp() {
             )}
           </div>
         )}
-        {page === "home" && (
+        {(page === "home" || (page === "developers" && !isOwner)) && (
           <HomePage
+            isOwner={isOwner}
             speaking={speaking}
             generating={generating}
             hasKey={Boolean(effectiveApiKey)}
@@ -1967,6 +1969,7 @@ function StudioApp() {
         )}
         {page === "welcome" && (
           <WelcomePage
+            isOwner={isOwner}
             hasKey={Boolean(effectiveApiKey)}
             selectedVoiceName={selectedVoice.name}
             go={setPage}
@@ -2271,7 +2274,7 @@ function StudioApp() {
           />
         )}
 
-        {page === "developers" && (
+        {page === "developers" && isOwner && (
           <DevelopersPage
             voiceId={selectedVoice.id}
             voiceName={selectedVoice.name}
@@ -2336,7 +2339,7 @@ function StudioApp() {
         className="fixed inset-x-3 bottom-safe-offset-3 z-30 rounded-[24px] border border-[var(--border)] bg-[var(--surface)]/95 shadow-[var(--shadow-lift)] backdrop-blur-xl md:hidden"
         aria-label="Main"
       >
-        <div className="grid grid-cols-7 p-1.5">
+        <div className={`grid ${mobileNavItems.length >= 7 ? "grid-cols-7" : "grid-cols-6"} p-1.5`}>
           {mobileNavItems.map((item) => {
             const Icon = item.icon;
             return (
@@ -2418,12 +2421,14 @@ function HistoryList({
 }
 
 function WelcomePage({
+  isOwner,
   selectedVoiceName,
   go,
   onWelcomeVoice,
   speaking,
   generating,
 }: {
+  isOwner: boolean;
   hasKey: boolean;
   selectedVoiceName: string;
   go: (page: Page) => void;
@@ -2435,7 +2440,7 @@ function WelcomePage({
     { icon: AudioLines, title: "Speak", body: "Sonic 3.6 · 44 languages · Urdu included.", page: "tts" },
     { icon: Mic, title: "Listen", body: "Ink transcription · word timestamps.", page: "stt" },
     { icon: Library, title: "Voices", body: "500+ voices. Anuj first.", page: "voices" },
-    { icon: Code2, title: "Developers", body: "TypeScript + Python, ready to copy.", page: "developers" },
+    ...(isOwner ? [{ icon: Code2, title: "Developers", body: "TypeScript + Python, ready to copy.", page: "developers" as Page }] : []),
   ];
   const steps: [string, string][] = [
     ["1 · Script", "Short sentences. Clean punctuation."],
@@ -2542,6 +2547,7 @@ function WelcomePage({
 }
 
 function HomePage({
+  isOwner,
   speaking,
   generating,
   selectedVoice,
@@ -2550,6 +2556,7 @@ function HomePage({
   go,
   setEmotionAndGo,
 }: {
+  isOwner: boolean;
   speaking: boolean;
   generating: boolean;
   hasKey: boolean;
@@ -2706,7 +2713,9 @@ function HomePage({
         <span className="font-display font-bold text-[var(--text)]">ZSI Voice Studio</span>
         <span>by ZSI Growth</span>
         <span className="ml-auto flex gap-4">
-          <button type="button" onClick={() => go("developers")} className="font-semibold">Developers</button>
+          {isOwner && (
+            <button type="button" onClick={() => go("developers")} className="font-semibold">Developers</button>
+          )}
           <button type="button" onClick={() => go("settings")} className="font-semibold">Settings</button>
         </span>
       </footer>

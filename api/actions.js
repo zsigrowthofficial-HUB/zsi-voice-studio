@@ -296,7 +296,7 @@ async function requireUser(token) {
 function resolveCartesiaKey(args) {
   const supplied = String(args.apiKey || "").trim();
   const key = supplied && supplied !== "server-managed" ? supplied : CARTESIA_API_KEY;
-  if (!key) throw new Error("The voice engine is not configured yet. Please try again later.");
+  if (!key) throw new Error("Voice generation is not available right now — the voice service is not configured yet. Please try again later.");
   return key;
 }
 
@@ -321,8 +321,17 @@ async function cartesiaFetch(url, apiKey, init = {}) {
 
 async function cartesiaError(label, res) {
   const detail = (await res.text().catch(() => "")).slice(0, 200);
+  const lower = detail.toLowerCase();
+  // Exact causes in plain English — missing configuration and exhausted
+  // credits must never surface as a silent failure or a raw API dump.
+  if (res.status === 402 || /credit|quota|insufficient|billing|payment/.test(lower)) {
+    return `${label} failed: the voice service has run out of credits. Please try again later.`;
+  }
   if (res.status === 401 || res.status === 403) {
-    return `${label} failed (${res.status}): the voice engine key was not accepted. ${detail}`;
+    return `${label} failed: the voice service is not configured correctly. Please try again later.`;
+  }
+  if (res.status === 429) {
+    return `${label} failed: the voice service is busy right now (rate limit). Wait a moment and try again.`;
   }
   return `${label} failed (${res.status}). ${detail}`;
 }
@@ -396,7 +405,11 @@ const actions = {
 
   // Google Client ID is managed via the GOOGLE_CLIENT_ID env var on the
   // hosted build; Settings saves are acknowledged but not persisted.
-  async saveGoogleClientId() {
+  // Owner-session gated like every other owner control: a customer or
+  // anonymous caller can never change (or probe) site configuration.
+  async saveGoogleClientId(args, ctx) {
+    const user = await userForToken(ctx.token || str(args.token, 4000));
+    if (!user?.owner) return { ok: false };
     return { ok: false };
   },
 

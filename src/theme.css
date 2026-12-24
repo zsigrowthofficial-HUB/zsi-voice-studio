@@ -146,3 +146,51 @@ article:hover { box-shadow: var(--shadow-lift); }
   article { transition: none; }
   article:hover { transform: none; }
 }
+
+/* Profile Settings theme toggle: explicit Light/Dark choice wins over
+   the system setting; "System" removes data-theme and the media query
+   above decides again. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f7fc;
+  --surface: #ffffff;
+  --surface2: #edf1f9;
+  --text: #010101;
+  --dim: #5a6a86;
+  --border: rgba(15, 35, 80, 0.10);
+  --accent: #1255d8;
+  --accent-bright: #1255d8;
+  --shadow-card: 0 1px 2px rgba(10, 25, 60, 0.04), 0 12px 32px -16px rgba(10, 25, 60, 0.10);
+  --shadow-lift: 0 2px 6px rgba(10, 25, 60, 0.06), 0 24px 56px -24px rgba(10, 25, 60, 0.22);
+  --shadow-btn: 0 1px 2px rgba(10, 25, 60, 0.14), 0 8px 20px -8px rgba(18, 85, 216, 0.45);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0a1730;
+  --surface: #10224a;
+  --surface2: #18305f;
+  --text: #ffffff;
+  --dim: #a8bce0;
+  --border: rgba(140, 175, 255, 0.2);
+  --accent: #1255d8;
+  --accent-bright: #6ea8ff;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px -12px rgba(0, 0, 0, 0.6);
+  --shadow-lift: 0 2px 6px rgba(0, 0, 0, 0.45), 0 24px 56px -16px rgba(0, 0, 0, 0.7);
+  --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 28px -8px rgba(18, 85, 216, 0.8);
+}
+:root[data-theme="dark"] body {
+  background-image:
+    radial-gradient(820px 420px at 88% -140px, rgba(18, 85, 216, 0.20), transparent 65%);
+}
+:root[data-theme="light"] body {
+  background-image:
+    radial-gradient(820px 420px at 88% -140px, rgba(18, 85, 216, 0.08), transparent 65%);
+}
+
+/* Profile Settings animations toggle */
+:root[data-animations="off"] .wave-bar { animation: none; }
+:root[data-animations="off"] button,
+:root[data-animations="off"] article,
+:root[data-animations="off"] input,
+:root[data-animations="off"] select,
+:root[data-animations="off"] textarea { transition: none; }

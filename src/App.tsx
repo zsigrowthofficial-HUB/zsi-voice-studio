@@ -18,6 +18,7 @@ import {
   Home,
   KeyRound,
   Library,
+  LogOut,
   Mic,
   Pause,
   Play,
@@ -46,10 +47,15 @@ const FIELDS = {
   logIn: { password: { maxLength: 200, required: true } },
   saveGeneration: { text: { maxLength: 5000 } },
   cartesiaTts: { pronunciationDictId: { maxLength: 200 } },
+  updateProfileName: { name: { maxLength: 80, minLength: 2, required: true } },
+  changeEmail: { email: { maxLength: 200, required: true } },
+  changePassword: {
+    currentPassword: { maxLength: 200 },
+    newPassword: { maxLength: 200, minLength: 6, required: true },
+  },
 };
 
-
-type Page = "home" | "welcome" | "tts" | "stt" | "voices" | "developers" | "settings";
+type Page = "home" | "welcome" | "tts" | "stt" | "voices" | "developers" | "settings" | "profile";
 type Emotion = "excited" | "calm" | "sad" | "content" | "angry" | "scared" | "neutral";
 
 type Voice = {
@@ -528,10 +534,10 @@ function playUiSound(kind: "tap" | "success" | "pop" | "error" = "tap") {
   }
 }
 
-type GoogleUser = { name: string; email: string; picture: string; owner?: boolean };
+type GoogleUser = { name: string; email: string; picture: string; owner?: boolean; provider?: string };
 
-// The only Google account allowed to see/use the manage-key options.
-const OWNER_GOOGLE_EMAIL = "zsigrowthofficial@gmail.com";
+// Owner controls unlock only for the owner's Google-verified account
+// (server-set user.owner + owner email — see isOwner in StudioApp).
 
 declare global {
   interface Window {
@@ -1236,11 +1242,11 @@ function BootScreen({ note }: { note: string }) {
 // customer gets this recovery screen with a way back — never a black
 // screen. "Back to login" clears only the saved session, nothing else.
 class StudioErrorBoundary extends Component<{ children: ReactNode }, { crashed: boolean }> {
-  state = { crashed: false };
+  override state = { crashed: false };
   static getDerivedStateFromError() {
     return { crashed: true };
   }
-  render() {
+  override render() {
     if (!this.state.crashed) return this.props.children;
     return (
       <div className="flex min-h-dvh-safe flex-col items-center justify-center gap-4 bg-[var(--bg)] px-6 text-center text-[var(--text)]">
@@ -1284,15 +1290,38 @@ export function App() {
 function StudioApp() {
   const queryClient = useQueryClient();
   const [page, setPage] = useState<Page>("home");
-  const [backPage, setBackPage] = useState<Page>("home");
-  const prevPageRef = useRef<Page>("home");
+  // Each page is separate; the back arrow returns to the exact page the
+  // visitor came from (history stack), or Home when there is none.
+  const pageHistoryRef = useRef<Page[]>([]);
+  function navigate(next: Page) {
+    if (next === page) return;
+    pageHistoryRef.current.push(page);
+    setPage(next);
+  }
+  function goBack() {
+    const prev = pageHistoryRef.current.pop() ?? "home";
+    setPage(prev === page ? "home" : prev);
+  }
   useEffect(() => {
-    if (prevPageRef.current !== page) {
-      setBackPage(prevPageRef.current);
-      prevPageRef.current = page;
-    }
+    window.scrollTo({ top: 0 });
   }, [page]);
   const [soundOn, setSoundOn] = useState(() => loadLocal("zsi_ui_sounds") !== "off");
+  const [theme, setTheme] = useState<Prefs["theme"]>(() => {
+    const saved = loadLocal("zsi_theme");
+    return saved === "light" || saved === "dark" ? saved : "system";
+  });
+  const [autoplay, setAutoplay] = useState(() => loadLocal("zsi_autoplay") !== "off");
+  const [animations, setAnimations] = useState(() => loadLocal("zsi_animations") !== "off");
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "system") root.removeAttribute("data-theme");
+    else root.setAttribute("data-theme", theme);
+    saveLocal("zsi_theme", theme === "system" ? "" : theme);
+  }, [theme]);
+  useEffect(() => {
+    document.documentElement.setAttribute("data-animations", animations ? "on" : "off");
+    saveLocal("zsi_animations", animations ? "" : "off");
+  }, [animations]);
   const firstPageRef = useRef(true);
   useEffect(() => {
     if (firstPageRef.current) {
@@ -1384,6 +1413,7 @@ function StudioApp() {
   const effectiveSupabaseUrl = supabaseUrl || authConfig.data?.supabaseUrl || "";
   const effectiveSupabaseKey = supabaseKey || authConfig.data?.supabaseAnonKey || "";
   const supabaseConnected = Boolean(effectiveSupabaseUrl && effectiveSupabaseKey);
+
   // Hosted build: the Cartesia key lives in the server environment, so
   // every signed-in customer gets real voices with nothing to paste. The
   // placeholder tells the server to use its own key; an owner-pasted key
@@ -1482,8 +1512,11 @@ function StudioApp() {
   const [ttsText, setTtsText] = useState(
     "Welcome to ZSI Growth! Today we will learn why the orders are not coming in, and how to fix it!",
   );
-  const [emotion, setEmotion] = useState<Emotion>("excited");
-  const [autoEmotion, setAutoEmotion] = useState(true);
+  const [emotion, setEmotion] = useState<Emotion>(() => {
+    const saved = loadLocal("zsi_default_emotion");
+    return saved === "calm" || saved === "sad" || saved === "neutral" ? saved : "excited";
+  });
+  const [autoEmotion, setAutoEmotion] = useState(() => loadLocal("zsi_auto_emotion") !== "off");
   const [speed, setSpeed] = useState(1);
   const [volume, setVolume] = useState(1);
   const [sampleRate, setSampleRate] = useState(48000);
@@ -1623,97 +1656,52 @@ function StudioApp() {
     return all;
   }
 
-  // Browser-voice preview. Resolves true ONLY when speech actually
-  // starts (onstart); if the browser produces no audio, it resolves
-  // false and shows a clear error — never a silent no-audio.
-  async function speakBrowserFallback(text: string, emo: Emotion, langCode: string): Promise<boolean> {
-    if (!("speechSynthesis" in window)) {
-      setTtsError("Voice preview is not available in this browser. Try Chrome, or generate the voice on the Speak page.");
-      return false;
-    }
-    window.speechSynthesis.cancel();
-    // Voices load asynchronously in some browsers; wait briefly for them.
-    if (window.speechSynthesis.getVoices().length === 0) {
-      await new Promise<void>((resolve) => {
-        const timer = window.setTimeout(resolve, 800);
-        window.speechSynthesis.addEventListener(
-          "voiceschanged",
-          () => {
-            window.clearTimeout(timer);
-            resolve();
-          },
-          { once: true },
-        );
-      });
-    }
-    const utter = new SpeechSynthesisUtterance(text);
-    const preset = EMOTIONS.find((e) => e.value === emo) ?? EMOTIONS[0];
-    utter.lang = langCode === "en" ? "en-US" : "ur-PK";
-    utter.pitch = preset?.pitch ?? 1;
-    utter.rate = Math.min(2, Math.max(0.4, (preset?.rate ?? 1) * speed));
-    utter.volume = Math.min(1, volume);
-    const voices = window.speechSynthesis.getVoices();
-    const match =
-      voices.find((v) => v.lang.toLowerCase().startsWith(utter.lang.slice(0, 2))) ??
-      voices.find((v) => v.lang.toLowerCase().startsWith("en")) ??
-      voices[0];
-    if (match) utter.voice = match;
-    return new Promise<boolean>((resolve) => {
-      let settled = false;
-      const finish = (ok: boolean) => {
-        if (settled) return;
-        settled = true;
-        resolve(ok);
-      };
-      utter.onstart = () => {
-        setSpeaking(true);
-        finish(true);
-      };
-      utter.onend = () => setSpeaking(false);
-      utter.onerror = (event) => {
-        setSpeaking(false);
-        if (event.error !== "interrupted" && event.error !== "canceled") {
-          setTtsError("Voice preview could not play in this browser. Try Chrome, or generate the voice on the Speak page.");
-          finish(false);
-        }
-      };
-      window.speechSynthesis.speak(utter);
-      // Some browsers accept speak() and then produce nothing at all.
-      window.setTimeout(() => {
-        if (!settled && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-          setSpeaking(false);
-          setTtsError("Voice preview could not play in this browser. Try Chrome, or generate the voice on the Speak page.");
-          finish(false);
-        }
-      }, 1800);
-    });
-  }
-
-  // Voice Library preview: real preview audio when the account provides
-  // it, browser voice otherwise — with visible feedback either way.
+  // Voice Library preview plays the voice's OWN sample
+  // (preview_file_url from the live Cartesia library, same name, same
+  // voice). No browser-voice stand-in impersonating the voice: when the
+  // sample cannot be loaded, the visitor gets a clear unavailable state.
   async function previewVoice(voice: Voice) {
     setTtsError("");
     setTtsNotice("");
     previewAudioRef.current?.pause();
-    if (voice.previewUrl) {
-      const audio = new Audio(voice.previewUrl);
-      previewAudioRef.current = audio;
+    let sampleUrl = voice.previewUrl ?? null;
+    let sampleName = voice.name;
+    if (!sampleUrl && effectiveApiKey) {
       try {
-        await audio.play();
-        setSpeaking(true);
-        audio.onended = () => setSpeaking(false);
-        setTtsNotice(`Playing preview · ${voice.name}`);
+        const all = await fetchAccountVoices(effectiveApiKey);
+        const shortName = voice.name.split("–")[0]?.trim().toLowerCase() ?? "";
+        const match =
+          all.find((v) => voice.id && v.id === voice.id) ??
+          all.find((v) => shortName && v.name.toLowerCase().startsWith(shortName));
+        if (match?.previewUrl) {
+          sampleUrl = match.previewUrl;
+          sampleName = match.name;
+        }
+      } catch (err) {
+        playUiSound("error");
+        setTtsError(friendlyVoiceError(err));
         return;
-      } catch {
-        /* fall through to browser voice */
       }
     }
-    const ok = await speakBrowserFallback(
-      `Hello, I am ${voice.name.split("–")[0]?.trim() ?? voice.name}. Welcome to ZSI Voice Studio!`,
-      voice.emotion,
-      voiceMatchesLanguage(voice, "english") && !voiceMatchesLanguage(voice, "urdu") ? "en" : "ur",
-    );
-    if (ok) setTtsNotice(`Playing preview · ${voice.name}`);
+    if (!sampleUrl) {
+      playUiSound("error");
+      setTtsError(
+        `The preview sample for ${voice.name} is not available right now. Please try again later.`,
+      );
+      return;
+    }
+    const audio = new Audio(sampleUrl);
+    previewAudioRef.current = audio;
+    try {
+      await audio.play();
+      setSpeaking(true);
+      audio.onended = () => setSpeaking(false);
+      setTtsNotice(`Playing preview · ${sampleName}`);
+    } catch {
+      setSpeaking(false);
+      playUiSound("error");
+      setTtsError(`The preview sample for ${voice.name} could not play. Please try again.`);
+    }
   }
 
   async function generateSpeech(textOverride?: string) {
@@ -1780,11 +1768,15 @@ function StudioApp() {
         language: ttsLanguage,
         engine: "Sonic 3.6 (Cartesia)",
       });
-      window.setTimeout(() => {
-        audioRef.current?.play().catch(() => {
-          setTtsNotice(`Ready · ${voice.name} · ${emo.toUpperCase()} — tap play on the player to listen.`);
-        });
-      }, 60);
+      if (autoplay) {
+        window.setTimeout(() => {
+          audioRef.current?.play().catch(() => {
+            setTtsNotice(`Ready · ${voice.name} · ${emo.toUpperCase()} — tap play on the player to listen.`);
+          });
+        }, 60);
+      } else {
+        setTtsNotice(`Ready · ${voice.name} · ${emo.toUpperCase()} — tap play on the player to listen.`);
+      }
     } catch (err) {
       playUiSound("error");
       setTtsError(friendlyVoiceError(err));
@@ -1798,6 +1790,33 @@ function StudioApp() {
     previewAudioRef.current?.pause();
     audioRef.current?.pause();
     setSpeaking(false);
+  }
+
+  const prefs: Prefs = {
+    theme,
+    soundOn,
+    defaultEmotion: emotion,
+    autoplay,
+    animations,
+  };
+  function applyPrefs(next: Partial<Prefs>) {
+    if (next.theme !== undefined) setTheme(next.theme);
+    if (next.soundOn !== undefined) {
+      setSoundOn(next.soundOn);
+      saveLocal("zsi_ui_sounds", next.soundOn ? "on" : "off");
+      if (next.soundOn) window.setTimeout(() => playUiSound("success"), 30);
+    }
+    if (next.autoplay !== undefined) {
+      setAutoplay(next.autoplay);
+      saveLocal("zsi_autoplay", next.autoplay ? "" : "off");
+    }
+    if (next.animations !== undefined) setAnimations(next.animations);
+    if (next.defaultEmotion !== undefined) {
+      setEmotion(next.defaultEmotion);
+      setAutoEmotion(false);
+      saveLocal("zsi_default_emotion", next.defaultEmotion);
+      saveLocal("zsi_auto_emotion", "off");
+    }
   }
 
   const navItems: { page: Page; label: string; icon: typeof Home }[] = [
@@ -1848,7 +1867,7 @@ function StudioApp() {
         <div className="mx-auto flex max-w-7xl items-center gap-2 px-4 py-3 sm:gap-4 sm:px-8 sm:py-4">
           <button
             type="button"
-            onClick={() => setPage("home")}
+            onClick={() => navigate("home")}
             aria-label="ZSI Voice Studio home"
             className="flex items-center gap-2.5 text-left"
           >
@@ -1863,7 +1882,7 @@ function StudioApp() {
               <button
                 key={item.page}
                 type="button"
-                onClick={() => setPage(item.page)}
+                onClick={() => navigate(item.page)}
                 aria-current={page === item.page ? "page" : undefined}
                 className={`rounded-full px-3.5 py-2 text-sm font-medium ${
                   page === item.page
@@ -1891,16 +1910,21 @@ function StudioApp() {
           </button>
           <div className="shrink-0">
             {googleUser ? (
-              <span className="flex items-center gap-2 text-sm">
+              <button
+                type="button"
+                onClick={() => navigate("profile")}
+                aria-label="Your profile"
+                className="flex min-h-11 items-center gap-2 rounded-full text-sm"
+              >
                 {googleUser.picture ? (
                   <img src={googleUser.picture} alt="" className="h-8 w-8 rounded-full" />
                 ) : null}
                 <span className="hidden max-w-28 truncate font-medium sm:block">{googleUser.name}</span>
-              </span>
+              </button>
             ) : (
               <button
                 type="button"
-                onClick={() => setPage("settings")}
+                onClick={() => navigate("settings")}
                 aria-label="Continue with Google"
                 className="flex min-h-11 items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-semibold"
               >
@@ -1959,28 +1983,30 @@ function StudioApp() {
             selectedVoice={selectedVoice}
             onDemo={(text) => generateSpeech(text)}
             onStop={stopSpeaking}
-            go={setPage}
+            go={navigate}
             setEmotionAndGo={(emo) => {
               setEmotion(emo);
               setAutoEmotion(false);
-              setPage("tts");
+              navigate("tts");
             }}
           />
         )}
         {page === "welcome" && (
           <WelcomePage
+            onBack={goBack}
             isOwner={isOwner}
             hasKey={Boolean(effectiveApiKey)}
             selectedVoiceName={selectedVoice.name}
-            go={setPage}
+            go={navigate}
             onWelcomeVoice={() => generateSpeech("Welcome to ZSI Voice Studio! Turn your text into studio-quality voice, right here.")}
             speaking={speaking}
             generating={generating}
           />
         )}
         {page === "tts" && (
-          <section aria-label="Text to Speech studio" className="pt-10 sm:pt-14">
-            <h1 className="font-display text-4xl font-bold tracking-tight sm:text-5xl">Speak</h1>
+          <section aria-label="Text to Speech studio" className="pt-6 sm:pt-10">
+            <PageBackButton onBack={goBack} />
+            <h1 className="font-display mt-5 text-4xl font-bold tracking-tight sm:text-5xl">Speak</h1>
             <p className="mt-2 text-[var(--dim)]">Write. Listen. Download.</p>
 
             <div className="mt-8 grid gap-6 lg:grid-cols-[1.5fr_1fr]">
@@ -2103,7 +2129,7 @@ function StudioApp() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setPage("voices")}
+                    onClick={() => navigate("voices")}
                     className="mt-3 text-sm font-bold text-[var(--accent-bright)]"
                   >
                     View all voices →
@@ -2127,7 +2153,10 @@ function StudioApp() {
                       <input
                         type="checkbox"
                         checked={autoEmotion}
-                        onChange={(e) => setAutoEmotion(e.target.checked)}
+                        onChange={(e) => {
+                          setAutoEmotion(e.target.checked);
+                          saveLocal("zsi_auto_emotion", e.target.checked ? "" : "off");
+                        }}
                         className="h-5 w-5 accent-[#1255d8]"
                         aria-label="Auto-detect emotion from text"
                       />
@@ -2248,6 +2277,7 @@ function StudioApp() {
 
         {page === "stt" && (
           <SttPage
+            onBack={goBack}
             apiKey={effectiveApiKey}
             onSaveTranscript={(text, language, engine) => persistTranscript({ text, language, engine })}
             historyItems={transcriptItems}
@@ -2257,7 +2287,7 @@ function StudioApp() {
 
         {page === "voices" && (
           <VoicesPage
-            onBack={() => setPage(backPage === "voices" ? "home" : backPage)}
+            onBack={goBack}
             apiKey={effectiveApiKey}
             accountVoices={accountVoices}
             selectedVoice={selectedVoice}
@@ -2268,7 +2298,7 @@ function StudioApp() {
             onSelect={(voice) => {
               setSelectedVoice(voice);
               setEmotion(voice.emotion);
-              setPage("tts");
+              navigate("tts");
             }}
             onPreview={(voice) => void previewVoice(voice)}
           />
@@ -2276,6 +2306,7 @@ function StudioApp() {
 
         {page === "developers" && isOwner && (
           <DevelopersPage
+            onBack={goBack}
             voiceId={selectedVoice.id}
             voiceName={selectedVoice.name}
             emotion={effectiveEmotion}
@@ -2285,8 +2316,38 @@ function StudioApp() {
           />
         )}
 
+        {page === "profile" && googleUser && (
+          <ProfilePage
+            onBack={goBack}
+            user={googleUser}
+            token={sessionToken}
+            prefs={prefs}
+            onPrefsChange={applyPrefs}
+            onUserUpdated={(user) => {
+              setGoogleUser(user);
+              saveLocal("zsi_google_user", JSON.stringify(user));
+            }}
+            onSignOut={() => {
+              setSessionVerified(false);
+              if (sessionToken) {
+                void api.logOut({ token: sessionToken }).catch(() => {});
+                setSessionToken("");
+                saveLocal("zsi_session_token", "");
+              }
+              setGoogleUser(null);
+              saveLocal("zsi_google_user", "");
+              pageHistoryRef.current = [];
+              setPage("home");
+            }}
+          />
+        )}
+
         {page === "settings" && (
           <SettingsPage
+            onBack={goBack}
+            prefs={prefs}
+            onPrefsChange={applyPrefs}
+            onOpenProfile={() => navigate("profile")}
             isOwner={isOwner}
             apiKey={apiKey}
             onSaveKey={(key) => {
@@ -2346,7 +2407,7 @@ function StudioApp() {
               <button
                 key={item.page}
                 type="button"
-                onClick={() => setPage(item.page)}
+                onClick={() => navigate(item.page)}
                 aria-current={page === item.page ? "page" : undefined}
                 aria-label={item.label}
                 className={`flex min-h-[52px] flex-col items-center justify-center gap-1 rounded-[18px] px-0.5 py-2 text-[10px] font-bold leading-none ${
@@ -2361,6 +2422,138 @@ function StudioApp() {
         </div>
       </nav>
     </div>
+  );
+}
+
+// Profile Settings toggles — every switch really applies and persists
+// on this device: theme (light/dark/system), UI sounds, default
+// emotion, autoplay of generated voice, and animations.
+type Prefs = {
+  theme: "system" | "light" | "dark";
+  soundOn: boolean;
+  defaultEmotion: Emotion;
+  autoplay: boolean;
+  animations: boolean;
+};
+
+function ToggleSwitch({
+  label,
+  hint,
+  checked,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 py-3">
+      <div className="min-w-0">
+        <p className="font-semibold">{label}</p>
+        <p className="text-sm text-[var(--dim)]">{hint}</p>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        onClick={() => onChange(!checked)}
+        className={`relative h-8 w-14 shrink-0 rounded-full transition-colors ${checked ? "bg-[var(--accent)]" : "bg-[var(--surface2)] border border-[var(--border)]"}`}
+      >
+        <span
+          className={`absolute top-1 h-6 w-6 rounded-full bg-white shadow transition-all ${checked ? "left-7" : "left-1"}`}
+          aria-hidden="true"
+        />
+      </button>
+    </div>
+  );
+}
+
+function PreferencesCard({
+  prefs,
+  onPrefsChange,
+}: {
+  prefs: Prefs;
+  onPrefsChange: (next: Partial<Prefs>) => void;
+}) {
+  return (
+    <div className="rounded-[20px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[var(--shadow-card)] sm:p-8">
+      <h2 className="font-display text-xl font-bold">Settings</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">Changes apply instantly and stay saved on this device.</p>
+
+      <p className="mt-5 text-sm font-semibold">Theme</p>
+      <div className="mt-2 grid grid-cols-3 gap-2" role="group" aria-label="Theme">
+        {(
+          [
+            ["system", "System"],
+            ["light", "Light"],
+            ["dark", "Dark"],
+          ] as const
+        ).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            aria-pressed={prefs.theme === value}
+            onClick={() => onPrefsChange({ theme: value })}
+            className={`min-h-11 rounded-full px-3 py-2.5 text-sm font-bold ${
+              prefs.theme === value
+                ? "bg-[var(--accent)] text-white"
+                : "border border-[var(--border)] text-[var(--dim)]"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="mt-2 divide-y divide-[var(--border)]">
+        <ToggleSwitch
+          label="UI sounds"
+          hint="Soft tap and success sounds."
+          checked={prefs.soundOn}
+          onChange={(next) => onPrefsChange({ soundOn: next })}
+        />
+        <ToggleSwitch
+          label="Autoplay generated voice"
+          hint="Play the voice as soon as it is ready."
+          checked={prefs.autoplay}
+          onChange={(next) => onPrefsChange({ autoplay: next })}
+        />
+        <ToggleSwitch
+          label="Animations"
+          hint="Waveform and motion effects."
+          checked={prefs.animations}
+          onChange={(next) => onPrefsChange({ animations: next })}
+        />
+      </div>
+
+      <p className="mt-4 text-sm font-semibold">Default emotion</p>
+      <div className="mt-1.5">
+        <Dropdown
+          label="Default emotion"
+          value={prefs.defaultEmotion}
+          options={SIMPLE_EMOTIONS.map((emo) => ({ value: emo.value, label: emo.label }))}
+          onChange={(value) => onPrefsChange({ defaultEmotion: value as Emotion })}
+        />
+      </div>
+      <p className="mt-1.5 text-xs text-[var(--dim)]">Used on the Speak page until you change it there.</p>
+    </div>
+  );
+}
+
+// Every inner page is its own screen with a back arrow at the top, so
+// anyone can easily return to the page they came from.
+function PageBackButton({ onBack }: { onBack: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onBack}
+      aria-label="Go back"
+      className="flex min-h-11 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-bold shadow-[var(--shadow-card)]"
+    >
+      <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Back
+    </button>
   );
 }
 
@@ -2421,6 +2614,7 @@ function HistoryList({
 }
 
 function WelcomePage({
+  onBack,
   isOwner,
   selectedVoiceName,
   go,
@@ -2428,6 +2622,7 @@ function WelcomePage({
   speaking,
   generating,
 }: {
+  onBack: () => void;
   isOwner: boolean;
   hasKey: boolean;
   selectedVoiceName: string;
@@ -2449,7 +2644,10 @@ function WelcomePage({
     ["4 · Download", "Listen fully, then take the 48 kHz WAV."],
   ];
   return (
-    <div className="pt-8 sm:pt-14">
+    <div className="pt-6 sm:pt-10">
+      <div className="mb-5">
+        <PageBackButton onBack={onBack} />
+      </div>
       <section aria-label="Welcome" className="overflow-hidden rounded-[28px] bg-[#010101] p-6 text-white shadow-[var(--shadow-lift)] sm:p-10">
         <p className="inline-flex items-center gap-2 rounded-full bg-white/10 px-3.5 py-1.5 text-xs font-bold">
           <Compass className="h-3.5 w-3.5 text-[var(--beige)]" aria-hidden="true" />
@@ -2724,11 +2922,13 @@ function HomePage({
 }
 
 function SttPage({
+  onBack,
   apiKey,
   onSaveTranscript,
   historyItems,
   onDeleteTranscript,
 }: {
+  onBack: () => void;
   apiKey: string;
   onSaveTranscript: (text: string, language: string, engine: string) => void;
   historyItems: { id: string; source: "supabase" | "local"; text: string; meta: string }[];
@@ -2839,8 +3039,9 @@ function SttPage({
   }
 
   return (
-    <section aria-label="Speech to Text studio" className="pt-10 sm:pt-14">
-      <h1 className="font-display text-4xl font-bold tracking-tight sm:text-5xl">Listen</h1>
+    <section aria-label="Speech to Text studio" className="pt-6 sm:pt-10">
+      <PageBackButton onBack={onBack} />
+      <h1 className="font-display mt-5 text-4xl font-bold tracking-tight sm:text-5xl">Listen</h1>
       <p className="mt-2 text-[var(--dim)]">Speak. Your words write themselves.</p>
 
       <div className="mt-8 grid gap-6 lg:grid-cols-[1.5fr_1fr]">
@@ -3058,13 +3259,7 @@ function VoicesPage({
 
   return (
     <section aria-label="Voice Library" className="pt-6 sm:pt-10">
-      <button
-        type="button"
-        onClick={onBack}
-        className="flex min-h-11 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-bold shadow-[var(--shadow-card)]"
-      >
-        <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Back
-      </button>
+      <PageBackButton onBack={onBack} />
       <h1 className="font-display mt-5 text-4xl font-bold tracking-tight sm:text-5xl">Voices</h1>
       <p className="mt-2 text-[var(--dim)]">Anuj first — the owner's favourite.</p>
 
@@ -3156,6 +3351,9 @@ function VoicesPage({
         </div>
         <p className="text-xs font-semibold text-[var(--dim)]" role="status">
           {filtered.length} {filtered.length === 1 ? "voice" : "voices"}
+          {accountVoices.length > 0
+            ? " · Preview plays each voice's own sample."
+            : " · Preview samples load with the live voice library."}
         </p>
         {notice && (
           <p className="rounded-xl border border-[var(--border)] px-3.5 py-2.5 text-sm" role="status">
@@ -3266,6 +3464,7 @@ function CodeBlock({ title, code }: { title: string; code: string }) {
 }
 
 function DevelopersPage({
+  onBack,
   voiceId,
   voiceName,
   emotion,
@@ -3273,6 +3472,7 @@ function DevelopersPage({
   volume,
   sampleRate,
 }: {
+  onBack: () => void;
   voiceId: string | null;
   voiceName: string;
   emotion: Emotion;
@@ -3390,8 +3590,9 @@ const { data: voices, has_more } = await res.json();
 // Each voice: id, name, tagline, description, language, gender, preview_file_url`;
 
   return (
-    <section aria-label="Developer integration" className="pt-10 sm:pt-14">
-      <h1 className="font-display text-4xl font-bold tracking-tight sm:text-5xl">Developers</h1>
+    <section aria-label="Developer integration" className="pt-6 sm:pt-10">
+      <PageBackButton onBack={onBack} />
+      <h1 className="font-display mt-5 text-4xl font-bold tracking-tight sm:text-5xl">Developers</h1>
       <p className="mt-2 text-[var(--dim)]">With your current settings — copy, paste, ship.</p>
       <div className="mt-6 space-y-6">
         <CodeBlock title="TypeScript — Text to Speech (Sonic 3.6)" code={tsCode} />
@@ -3404,10 +3605,12 @@ const { data: voices, has_more } = await res.json();
   );
 }
 
-const SUPABASE_SQL = `-- ZSI Voice Studio history tables
+const SUPABASE_SQL = `-- ZSI Voice Studio history tables (own-row RLS: each customer sees
+-- only their own rows; anon gets no access at all)
 -- Run once in Supabase Dashboard > SQL Editor
 create table if not exists public.voice_generations (
   id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
   text text not null,
   emotion text not null default '',
   voice_name text not null default '',
@@ -3417,6 +3620,7 @@ create table if not exists public.voice_generations (
 );
 create table if not exists public.voice_transcripts (
   id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
   text text not null,
   language text not null default '',
   engine text not null default '',
@@ -3424,14 +3628,259 @@ create table if not exists public.voice_transcripts (
 );
 alter table public.voice_generations enable row level security;
 alter table public.voice_transcripts enable row level security;
-create policy "voice_generations anon all" on public.voice_generations
-  for all to anon using (true) with check (true);
-create policy "voice_transcripts anon all" on public.voice_transcripts
-  for all to anon using (true) with check (true);
-grant select, insert, delete on public.voice_generations to anon;
-grant select, insert, delete on public.voice_transcripts to anon;`;
+drop policy if exists "own generations" on public.voice_generations;
+create policy "own generations" on public.voice_generations
+  for all to authenticated
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+drop policy if exists "own transcripts" on public.voice_transcripts;
+create policy "own transcripts" on public.voice_transcripts
+  for all to authenticated
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+grant select, insert, delete on public.voice_generations to authenticated;
+grant select, insert, delete on public.voice_transcripts to authenticated;`;
+
+// Separate Profile page (header avatar opens this — not Settings):
+// change name, change email (confirmation link), change/set password,
+// working Settings toggles, and Sign out at the very end.
+function ProfilePage({
+  onBack,
+  user,
+  token,
+  prefs,
+  onPrefsChange,
+  onUserUpdated,
+  onSignOut,
+}: {
+  onBack: () => void;
+  user: GoogleUser;
+  token: string;
+  prefs: Prefs;
+  onPrefsChange: (next: Partial<Prefs>) => void;
+  onUserUpdated: (user: GoogleUser) => void;
+  onSignOut: () => void;
+}) {
+  const [nameDraft, setNameDraft] = useState(user.name);
+  const [emailDraft, setEmailDraft] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState("");
+  const hasPassword = (user.provider ?? "").includes("email");
+  const isOwnerAccount = user.owner === true;
+
+  async function run(kind: string, action: () => Promise<string>) {
+    setBusy(kind);
+    setError("");
+    setNotice("");
+    try {
+      setNotice(await action());
+      playUiSound("success");
+    } catch (err) {
+      playUiSound("error");
+      setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  const inputClass =
+    "mt-1.5 w-full rounded-[14px] border border-[var(--border)] bg-[var(--bg)] px-4 py-3.5 outline-none focus:border-[var(--accent-bright)]";
+  const saveClass =
+    "mt-3 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-white shadow-[var(--shadow-btn)] disabled:opacity-50";
+  const cardClass =
+    "rounded-[20px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[var(--shadow-card)] sm:p-8";
+
+  return (
+    <section aria-label="Profile" className="pt-6 sm:pt-10">
+      <PageBackButton onBack={onBack} />
+      <div className="mt-5 flex items-center gap-4">
+        {user.picture ? (
+          <img src={user.picture} alt="" className="h-16 w-16 rounded-full" />
+        ) : (
+          <span className="font-display flex h-16 w-16 items-center justify-center rounded-full bg-[var(--accent)] text-2xl font-bold text-white" aria-hidden="true">
+            {(user.name.trim()[0] ?? "Z").toUpperCase()}
+          </span>
+        )}
+        <div className="min-w-0">
+          <h1 className="font-display truncate text-3xl font-bold tracking-tight sm:text-4xl">{user.name}</h1>
+          <p className="truncate text-[var(--dim)]">{user.email}</p>
+        </div>
+      </div>
+
+      {notice && (
+        <p className="mt-5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm" role="status">
+          {notice}
+        </p>
+      )}
+      {error && (
+        <p className="mt-5 rounded-2xl border border-red-600/40 bg-red-500/10 px-4 py-3 text-sm font-semibold text-red-700 dark:text-red-300" role="alert">
+          {error}
+        </p>
+      )}
+
+      <div className="mt-8 grid gap-6 lg:grid-cols-2">
+        <div className={cardClass}>
+          <h2 className="font-display text-xl font-bold">Name</h2>
+          <label htmlFor="profile-name" className="mt-4 block text-sm font-semibold">
+            Display name
+          </label>
+          <input
+            {...FIELDS.updateProfileName.name}
+            id="profile-name"
+            type="text"
+            autoComplete="name"
+            value={nameDraft}
+            onChange={(e) => setNameDraft(e.target.value)}
+            className={inputClass}
+          />
+          <button
+            type="button"
+            disabled={busy !== "" || nameDraft.trim().length < 2 || nameDraft.trim() === user.name}
+            onClick={() =>
+              void run("name", async () => {
+                const result = await api.updateProfileName({ token, name: nameDraft.trim() });
+                onUserUpdated(result.user);
+                return "Name updated.";
+              })
+            }
+            className={saveClass}
+          >
+            {busy === "name" ? "Saving…" : "Save name"}
+          </button>
+        </div>
+
+        <div className={cardClass}>
+          <h2 className="font-display text-xl font-bold">Email</h2>
+          {isOwnerAccount ? (
+            <p className="mt-3 text-sm text-[var(--dim)]">
+              Owner account — this Google email stays as it is, so owner controls keep working.
+            </p>
+          ) : (
+            <>
+              <label htmlFor="profile-email" className="mt-4 block text-sm font-semibold">
+                New email
+              </label>
+              <input
+                {...FIELDS.changeEmail.email}
+                id="profile-email"
+                type="email"
+                autoComplete="email"
+                value={emailDraft}
+                onChange={(e) => setEmailDraft(e.target.value)}
+                placeholder="you@gmail.com"
+                className={inputClass}
+              />
+              <p className="mt-1.5 text-xs text-[var(--dim)]">
+                A confirmation link goes to the new email. Your email changes only after you click it.
+              </p>
+              <button
+                type="button"
+                disabled={busy !== "" || !emailDraft.trim()}
+                onClick={() =>
+                  void run("email", async () => {
+                    const result = await api.changeEmail({ token, email: emailDraft.trim() });
+                    setEmailDraft("");
+                    return result.message;
+                  })
+                }
+                className={saveClass}
+              >
+                {busy === "email" ? "Sending…" : "Change email"}
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className={cardClass}>
+          <h2 className="font-display text-xl font-bold">{hasPassword ? "Password" : "Set a password"}</h2>
+          {isOwnerAccount ? (
+            <p className="mt-3 text-sm text-[var(--dim)]">
+              Owner account signs in with Google only — no password is set for it.
+            </p>
+          ) : (
+            <>
+              {!hasPassword && (
+                <p className="mt-3 text-sm text-[var(--dim)]">
+                  You log in with Google. Set a password to also log in with email + password.
+                </p>
+              )}
+              {hasPassword && (
+                <>
+                  <label htmlFor="profile-current-password" className="mt-4 block text-sm font-semibold">
+                    Current password
+                  </label>
+                  <input
+                    {...FIELDS.changePassword.currentPassword}
+                    id="profile-current-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className={inputClass}
+                  />
+                </>
+              )}
+              <label htmlFor="profile-new-password" className="mt-4 block text-sm font-semibold">
+                New password
+              </label>
+              <input
+                {...FIELDS.changePassword.newPassword}
+                id="profile-new-password"
+                type="password"
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="At least 6 characters"
+                className={inputClass}
+              />
+              <button
+                type="button"
+                disabled={busy !== "" || newPassword.length < 6 || (hasPassword && !currentPassword)}
+                onClick={() =>
+                  void run("password", async () => {
+                    const result = await api.changePassword({
+                      token,
+                      currentPassword: hasPassword ? currentPassword : undefined,
+                      newPassword,
+                    });
+                    setCurrentPassword("");
+                    setNewPassword("");
+                    return result.message;
+                  })
+                }
+                className={saveClass}
+              >
+                {busy === "password" ? "Saving…" : hasPassword ? "Change password" : "Set password"}
+              </button>
+            </>
+          )}
+        </div>
+
+        <PreferencesCard prefs={prefs} onPrefsChange={onPrefsChange} />
+      </div>
+
+      <div className="mt-10 border-t border-[var(--border)] pt-6">
+        <button
+          type="button"
+          onClick={onSignOut}
+          className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-full border border-red-600/40 bg-red-500/10 px-6 py-3.5 font-bold text-red-700 dark:text-red-300 sm:w-auto sm:min-w-60"
+        >
+          <LogOut className="h-5 w-5" aria-hidden="true" /> Sign out
+        </button>
+        <p className="mt-2.5 text-xs text-[var(--dim)]">Signed in as {user.email}</p>
+      </div>
+    </section>
+  );
+}
 
 function SettingsPage({
+  onBack,
+  prefs,
+  onPrefsChange,
+  onOpenProfile,
   isOwner,
   apiKey,
   onSaveKey,
@@ -3445,6 +3894,10 @@ function SettingsPage({
   googleUser,
   onGoogleUser,
 }: {
+  onBack: () => void;
+  prefs: Prefs;
+  onPrefsChange: (next: Partial<Prefs>) => void;
+  onOpenProfile: () => void;
   isOwner: boolean;
   apiKey: string;
   onSaveKey: (key: string) => boolean;
@@ -3482,8 +3935,9 @@ function SettingsPage({
   }, [isOwner, googleClientId, supabaseUrl]);
 
   return (
-    <section aria-label="Settings" className="pt-10 sm:pt-14">
-      <h1 className="font-display text-4xl font-bold tracking-tight sm:text-5xl">Settings</h1>
+    <section aria-label="Settings" className="pt-6 sm:pt-10">
+      <PageBackButton onBack={onBack} />
+      <h1 className="font-display mt-5 text-4xl font-bold tracking-tight sm:text-5xl">Settings</h1>
       <p className="mt-2 text-[var(--dim)]">{isOwner ? "Owner controls." : "Your account."}</p>
 
       {notice && (
@@ -3501,6 +3955,7 @@ function SettingsPage({
       )}
 
       <div className="mt-8 grid gap-6 lg:grid-cols-2">
+        <PreferencesCard prefs={prefs} onPrefsChange={onPrefsChange} />
         {isOwner && (
         <div className="rounded-[20px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[var(--shadow-card)] sm:p-8">
           <h2 className="font-display flex items-center gap-2 text-xl font-bold">
@@ -3601,13 +4056,10 @@ function SettingsPage({
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  onGoogleUser(null);
-                  setNotice("Signed out.");
-                }}
+                onClick={onOpenProfile}
                 className="mt-3 rounded-full border border-[var(--border)] px-5 py-2.5 font-semibold"
               >
-                Sign out
+                Open profile
               </button>
             </div>
           ) : (
@@ -3773,6 +4225,19 @@ function SettingsPage({
         </div>
         )}
       </div>
+
+      {googleUser && (
+        <div className="mt-10 border-t border-[var(--border)] pt-6">
+          <button
+            type="button"
+            onClick={() => onGoogleUser(null)}
+            className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-full border border-red-600/40 bg-red-500/10 px-6 py-3.5 font-bold text-red-700 dark:text-red-300 sm:w-auto sm:min-w-60"
+          >
+            <LogOut className="h-5 w-5" aria-hidden="true" /> Sign out
+          </button>
+          <p className="mt-2.5 text-xs text-[var(--dim)]">Signed in as {googleUser.email}</p>
+        </div>
+      )}
     </section>
   );
 }

@@ -226,6 +226,7 @@ function publicSupabaseUser(user) {
     // Owner only for the owner's Google-verified account — an
     // email/password signup with the owner's address never unlocks it.
     owner: email === OWNER_EMAIL && (provider === "google" || providers.includes("google")),
+    provider: providers.length > 0 ? providers.join(",") : provider,
   };
 }
 
@@ -258,6 +259,7 @@ function readLocalSession(token) {
       email: normalizeEmail(user.email),
       picture: String(user.picture ?? ""),
       owner: user.owner === true && normalizeEmail(user.email) === OWNER_EMAIL,
+      provider: "google",
     };
   } catch {
     return null;
@@ -575,6 +577,99 @@ const actions = {
       }).catch(() => {});
     }
     return { ok: true };
+  },
+
+  // Profile (separate page): change name / email (confirmation link) /
+  // password via real Supabase Auth flows. Owner Google account identity
+  // is protected; nobody can move onto the owner's email.
+  async updateProfileName(args) {
+    const token = str(args.token, 4000);
+    const name = str(args.name, 80);
+    if (name.length < 2) throw new Error("Enter your name (at least 2 characters).");
+    if (!token || token.startsWith("local.")) {
+      throw new Error("Please log in again, then change your name from Profile.");
+    }
+    await requireUser(token);
+    const res = await supabaseAuthCall("/auth/v1/user", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ data: { name, full_name: name } }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(supabaseAuthError(res.status, data));
+    return { user: publicSupabaseUser(data) };
+  },
+
+  async changeEmail(args) {
+    const token = str(args.token, 4000);
+    const email = normalizeEmail(str(args.email, 200));
+    assertNotDisposableEmail(email);
+    if (!token || token.startsWith("local.")) {
+      throw new Error("Please log in again, then change your email from Profile.");
+    }
+    const current = await requireUser(token);
+    if (current.email === OWNER_EMAIL) {
+      throw new Error("The owner account email cannot be changed here — owner controls are tied to this Google account.");
+    }
+    if (email === OWNER_EMAIL) {
+      throw new Error("That email belongs to the owner account and cannot be used here.");
+    }
+    if (email === current.email) {
+      throw new Error("That is already your email. Enter a different email to change it.");
+    }
+    const res = await supabaseAuthCall("/auth/v1/user", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ email }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(supabaseAuthError(res.status, data));
+    return {
+      ok: true,
+      message: `Confirmation link sent to ${email}. Click it to finish changing your email — until then, ${current.email} stays your login email.`,
+    };
+  },
+
+  async changePassword(args) {
+    const token = str(args.token, 4000);
+    const currentPassword = String(args.currentPassword ?? "");
+    const newPassword = String(args.newPassword ?? "");
+    if (newPassword.length < 6) {
+      throw new Error("Create a strong password with at least 6 characters — mix letters and numbers.");
+    }
+    if (!token || token.startsWith("local.")) {
+      throw new Error("Please log in again, then change your password from Profile.");
+    }
+    const current = await requireUser(token);
+    if (current.email === OWNER_EMAIL) {
+      throw new Error("The owner account signs in with Google only — no password can be set for it.");
+    }
+    const hasPassword = String(current.provider ?? "").includes("email");
+    if (hasPassword) {
+      if (!currentPassword) {
+        throw new Error("Enter your current password first, then your new password.");
+      }
+      const verify = await supabaseAuthCall("/auth/v1/token?grant_type=password", {
+        method: "POST",
+        body: JSON.stringify({ email: current.email, password: currentPassword }),
+      });
+      if (!verify.ok) {
+        throw new Error("Your current password is incorrect. Check it and try again.");
+      }
+    }
+    const res = await supabaseAuthCall("/auth/v1/user", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ password: newPassword }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(supabaseAuthError(res.status, data, "reset"));
+    return {
+      ok: true,
+      message: hasPassword
+        ? "Password changed. Use the new password next time you log in."
+        : "Password set. You can now also log in with your email and this password.",
+    };
   },
 
   // History lives in Supabase (per-customer RLS). The local-history

@@ -38,6 +38,7 @@ export interface AuthUser {
   email: string;
   picture: string;
   owner: boolean;
+  provider?: string;
 }
 export interface AuthSession {
   token: string;
@@ -79,6 +80,12 @@ export const api = {
   googleLogIn: (args: { credential: string; clientId?: string }) => call<AuthSession>("googleLogIn", args),
   me: (args: { token: string }) => call<{ user: AuthUser | null }>("me", args),
   logOut: (args: { token: string }) => call<{ ok: boolean }>("logOut", args),
+  updateProfileName: (args: { token: string; name: string }) =>
+    call<{ user: AuthUser }>("updateProfileName", args),
+  changeEmail: (args: { token: string; email: string }) =>
+    call<{ ok: boolean; message: string }>("changeEmail", args),
+  changePassword: (args: { token: string; currentPassword?: string; newPassword: string }) =>
+    call<{ ok: boolean; message: string }>("changePassword", args),
   listHistory: (_args: Args = {}) =>
     call<{
       generations: { id: number; text: string; emotion: string; voiceName: string; language: string; engine: string; createdAt: string }[];

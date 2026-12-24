@@ -3638,6 +3638,8 @@ create policy "own transcripts" on public.voice_transcripts
   for all to authenticated
   using (auth.uid() = user_id)
   with check (auth.uid() = user_id);
+revoke all on public.voice_generations from anon;
+revoke all on public.voice_transcripts from anon;
 grant select, insert, delete on public.voice_generations to authenticated;
 grant select, insert, delete on public.voice_transcripts to authenticated;`;
 

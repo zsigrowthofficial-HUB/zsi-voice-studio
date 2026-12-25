@@ -279,7 +279,7 @@ async function userForToken(token) {
     if (!res.ok) return null;
     const user = await res.json();
     if (isDisposableEmail(user.email ?? "")) return null;
-    return publicSupabaseUser(user);
+    return { ...publicSupabaseUser(user), id: String(user.id ?? "") };
   } catch {
     return null;
   }
@@ -565,7 +565,9 @@ const actions = {
   },
 
   async me(args) {
-    return { user: await userForToken(str(args.token, 4000)) };
+    const meUser = await userForToken(str(args.token, 4000));
+    if (meUser) delete meUser.id;
+    return { user: meUser };
   },
 
   async logOut(args) {
@@ -806,19 +808,21 @@ const actions = {
   },
 
   async supabaseInsert(args) {
-    await requireUser(str(args.accessToken, 4000));
+    const sessionUser = await requireUser(str(args.accessToken, 4000));
+    if (!sessionUser.id) throw new Error("Please log in again.");
     requireSupabase();
     const table = args.kind === "generation" ? "voice_generations" : "voice_transcripts";
     const row =
       args.kind === "generation"
         ? {
+            user_id: sessionUser.id,
             text: str(args.text, 20000),
             emotion: str(args.emotion, 40),
             voice_name: str(args.voiceName, 120),
             language: str(args.language, 40),
             engine: str(args.engine, 60),
           }
-        : { text: str(args.text, 20000), language: str(args.language, 40), engine: str(args.engine, 60) };
+        : { user_id: sessionUser.id, text: str(args.text, 20000), language: str(args.language, 40), engine: str(args.engine, 60) };
     const res = await supabaseFetch(`${SUPABASE_URL}/rest/v1/${table}`, SUPABASE_ANON_KEY, {
       accessToken: str(args.accessToken, 4000),
       method: "POST",
@@ -830,11 +834,12 @@ const actions = {
   },
 
   async supabaseHistory(args) {
-    await requireUser(str(args.accessToken, 4000));
+    const sessionUser = await requireUser(str(args.accessToken, 4000));
+    if (!sessionUser.id) throw new Error("Please log in again.");
     requireSupabase();
     const read = async (table) => {
       const res = await supabaseFetch(
-        `${SUPABASE_URL}/rest/v1/${table}?select=*&order=created_at.desc&limit=50`,
+        `${SUPABASE_URL}/rest/v1/${table}?select=*&user_id=eq.${encodeURIComponent(sessionUser.id)}&order=created_at.desc&limit=50`,
         SUPABASE_ANON_KEY,
         { accessToken: str(args.accessToken, 4000) },
       );
@@ -869,11 +874,12 @@ const actions = {
   },
 
   async supabaseDelete(args) {
-    await requireUser(str(args.accessToken, 4000));
+    const sessionUser = await requireUser(str(args.accessToken, 4000));
+    if (!sessionUser.id) throw new Error("Please log in again.");
     requireSupabase();
     const table = args.kind === "generation" ? "voice_generations" : "voice_transcripts";
     const res = await supabaseFetch(
-      `${SUPABASE_URL}/rest/v1/${table}?id=eq.${encodeURIComponent(str(args.id, 100))}`,
+      `${SUPABASE_URL}/rest/v1/${table}?id=eq.${encodeURIComponent(str(args.id, 100))}&user_id=eq.${encodeURIComponent(sessionUser.id)}`,
       SUPABASE_ANON_KEY,
       { accessToken: str(args.accessToken, 4000), method: "DELETE", headers: { Prefer: "return=minimal" } },
     );
